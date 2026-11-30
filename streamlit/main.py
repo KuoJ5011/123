@@ -1,1 +1,115 @@
+from pathlib import Path
 
+import pandas as pd
+import streamlit as st
+
+
+REQUIRED_PLAYERS = 3
+SAMPLE_FILE = Path(__file__).with_name("sample_availability.csv")
+
+st.set_page_config(page_title="選手排班", layout="wide")
+st.title("選手排班")
+st.caption("目前使用模擬資料。請假只套用於所選時段，並保留在目前的工作階段。")
+
+availability = pd.read_csv(SAMPLE_FILE)
+availability["score"] = (
+    availability["match_points"]
+    + availability["attendance_rate"] * 0.1
+    + availability["contribution_points"]
+    - availability["penalty_points"]
+).round(1)
+
+absences = st.session_state.setdefault("absences", {})
+absent_rows = [
+    player in absences.get(slot, [])
+    for slot, player in availability[["slot", "player"]].itertuples(index=False, name=None)
+]
+available = availability.loc[[not absent for absent in absent_rows]]
+
+summary = (
+    available.groupby("slot", sort=False)
+    .agg(count=("player", "size"), preference=("preference", "sum"),
+         players=("player", "、".join))
+    .reindex(availability["slot"].unique())
+    .fillna({"count": 0, "preference": 0, "players": "無"})
+)
+summary[["count", "preference"]] = summary[["count", "preference"]].astype(int)
+summary["ranking_score"] = summary["count"] * 2 + summary["preference"]
+summary["eligible"] = summary["count"] >= REQUIRED_PLAYERS
+summary = summary.sort_values(
+    ["eligible", "ranking_score", "count"], ascending=False, kind="stable"
+)
+
+st.header("候選時段")
+st.caption("最低 3 人。排序分數為出席人數 × 2 ＋ 偏好總分（可出席 1 分、優先 2 分）。")
+st.dataframe(
+    summary.assign(status=summary["eligible"].map({True: "可安排", False: "人數不足"}))
+    [["status", "count", "preference", "ranking_score", "players"]]
+    .rename_axis("時段")
+    .reset_index()
+    .rename(columns={"status": "狀態", "count": "出席人數", "preference": "偏好總分",
+                     "ranking_score": "排序分數", "players": "可出席選手"}),
+    hide_index=True,
+)
+
+slot = st.selectbox("選擇時段", availability["slot"].unique().tolist(), key="selected_slot")
+original = availability.loc[availability["slot"].eq(slot)]
+roster = available.loc[available["slot"].eq(slot)].sort_values(
+    ["score", "player"], ascending=[False, True]
+)
+starting = roster.head(REQUIRED_PLAYERS)
+reserves = roster.iloc[REQUIRED_PLAYERS:]
+
+st.header("上場與遞補")
+st.caption("綜合分數 ＝ 正式賽積分 ＋ 出席率（0–100）× 0.1 ＋ 貢獻分 − 扣分。")
+if len(roster) < REQUIRED_PLAYERS:
+    st.warning(f"目前 {len(roster)} 人，低於 {REQUIRED_PLAYERS} 人門檻，請改選其他時段。")
+
+change = st.session_state.get("last_change")
+if change and change["slot"] == slot:
+    st.info(change["message"])
+
+columns = {
+    "player": "選手",
+    "score": "綜合分數",
+    "match_points": "正式賽積分",
+    "attendance_rate": "出席率 (%)",
+    "contribution_points": "貢獻分",
+    "penalty_points": "扣分",
+}
+st.subheader("上場推薦")
+st.dataframe(
+    starting[list(columns)].rename(columns=columns),
+    hide_index=True,
+)
+st.subheader("遞補順序")
+if reserves.empty:
+    st.caption("目前沒有遞補選手。")
+else:
+    st.dataframe(reserves[list(columns)].rename(columns=columns), hide_index=True)
+
+st.header("出席異動")
+absent_players = absences.get(slot, [])
+if absent_players:
+    st.write("已請假：" + "、".join(absent_players))
+
+player = st.selectbox("選擇要更新的選手", original["player"].tolist(), key=f"player:{slot}")
+is_absent = player in absent_players
+button_label = "取消請假" if is_absent else "標記請假"
+if st.button(button_label, type="primary"):
+    if is_absent:
+        absent_players.remove(player)
+    else:
+        absent_players.append(player)
+    absences[slot] = absent_players
+    updated_starting = original.loc[~original["player"].isin(absent_players)].sort_values(
+        ["score", "player"], ascending=[False, True]
+    ).head(REQUIRED_PLAYERS)
+    new_starters = updated_starting.loc[~updated_starting["player"].isin(starting["player"]), "player"]
+    action = "取消請假" if is_absent else "請假"
+    message = f"{slot}｜{player}已{action}。"
+    if not new_starters.empty:
+        label = "新進上場推薦" if is_absent else "遞補上場"
+        message += f"{label}：{'、'.join(new_starters)}。"
+    st.session_state.last_change = {"slot": slot, "message": message}
+    st.rerun()
