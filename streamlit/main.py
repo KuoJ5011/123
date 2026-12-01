@@ -1,3 +1,5 @@
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pandas as pd
@@ -6,12 +8,66 @@ import streamlit as st
 
 REQUIRED_PLAYERS = 3
 SAMPLE_FILE = Path(__file__).with_name("sample_availability.csv")
+DATABASE_FILE = SAMPLE_FILE.with_name("attendance.sqlite3")
+SCORE_COLUMNS = ["match_points", "attendance_rate", "contribution_points", "penalty_points"]
+DEFAULT_PREFERENCE = 1
+
+
+def initialize_database(sample):
+    with closing(sqlite3.connect(DATABASE_FILE)) as db, db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS players (
+                player TEXT PRIMARY KEY NOT NULL,
+                match_points INTEGER NOT NULL,
+                attendance_rate INTEGER NOT NULL,
+                contribution_points INTEGER NOT NULL,
+                penalty_points INTEGER NOT NULL
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS added_attendance (
+                slot TEXT NOT NULL,
+                player TEXT NOT NULL REFERENCES players(player),
+                PRIMARY KEY (slot, player)
+            )
+        """)
+        db.executemany(
+            "INSERT INTO players VALUES (?, ?, ?, ?, ?) ON CONFLICT(player) DO NOTHING",
+            sample[["player", *SCORE_COLUMNS]].drop_duplicates("player")
+            .itertuples(index=False, name=None),
+        )
+        players = pd.read_sql_query("SELECT * FROM players ORDER BY player", db)
+        additions = pd.read_sql_query(
+            "SELECT slot, player FROM added_attendance ORDER BY slot, player", db
+        )
+    return players, additions
+
+
+def add_attendance(slot, player):
+    with closing(sqlite3.connect(DATABASE_FILE)) as db, db:
+        db.execute("PRAGMA foreign_keys = ON")
+        result = db.execute(
+            "INSERT INTO added_attendance VALUES (?, ?) ON CONFLICT(slot, player) DO NOTHING",
+            (slot, player),
+        )
+        return result.rowcount == 1
+
 
 st.set_page_config(page_title="選手排班", layout="wide")
 st.title("選手排班")
-st.caption("目前使用模擬資料。請假只套用於所選時段，並保留在目前的工作階段。")
+st.caption("選手分數由 SQLite 名冊帶入。新增出席會存入資料庫，請假保留在目前的工作階段。")
 
-availability = pd.read_csv(SAMPLE_FILE)
+sample = pd.read_csv(SAMPLE_FILE)
+players, additions = initialize_database(sample)
+slots = sample["slot"].unique().tolist()
+attendance = pd.concat(
+    [
+        sample[["slot", "player", "preference"]],
+        additions.loc[additions["slot"].isin(slots)].assign(preference=DEFAULT_PREFERENCE),
+    ],
+    ignore_index=True,
+).drop_duplicates(["slot", "player"])
+availability = attendance.merge(players, on="player", validate="many_to_one")
 availability["score"] = (
     availability["match_points"]
     + availability["attendance_rate"] * 0.1
@@ -30,7 +86,7 @@ summary = (
     available.groupby("slot", sort=False)
     .agg(count=("player", "size"), preference=("preference", "sum"),
          players=("player", "、".join))
-    .reindex(availability["slot"].unique())
+    .reindex(slots)
     .fillna({"count": 0, "preference": 0, "players": "無"})
 )
 summary[["count", "preference"]] = summary[["count", "preference"]].astype(int)
@@ -52,7 +108,7 @@ st.dataframe(
     hide_index=True,
 )
 
-slot = st.selectbox("選擇時段", availability["slot"].unique().tolist(), key="selected_slot")
+slot = st.selectbox("選擇時段", slots, key="selected_slot")
 original = availability.loc[availability["slot"].eq(slot)]
 roster = available.loc[available["slot"].eq(slot)].sort_values(
     ["score", "player"], ascending=[False, True]
@@ -89,6 +145,24 @@ else:
     st.dataframe(reserves[list(columns)].rename(columns=columns), hide_index=True)
 
 st.header("出席異動")
+st.subheader("新增出席者")
+candidates = players.loc[~players["player"].isin(original["player"]), "player"].tolist()
+if candidates:
+    new_player = st.selectbox(
+        "從選手名冊選擇", candidates, index=None, key=f"add-player:{slot}"
+    )
+    if st.button("新增出席", disabled=new_player is None):
+        added = add_attendance(slot, new_player)
+        action = "已加入可出席名單" if added else "已在此時段的名單內"
+        st.session_state.last_change = {
+            "slot": slot,
+            "message": f"{slot}｜{new_player}{action}。",
+        }
+        st.rerun()
+else:
+    st.caption("名冊上的選手都已登記在此時段。")
+
+st.subheader("請假管理")
 absent_players = absences.get(slot, [])
 if absent_players:
     st.write("已請假：" + "、".join(absent_players))
